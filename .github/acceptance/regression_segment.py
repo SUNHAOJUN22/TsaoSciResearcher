@@ -233,29 +233,161 @@ def normalized_commands(repo: str) -> list[list[str]]:
     ]
 
 
+def _process_group_snapshot(group: int) -> list[dict]:
+    """Observe Linux tasks; signal 0 alone also counts exited zombies."""
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return []
+    if sys.platform != "linux":
+        raise ValueError("process group observation requires Linux procfs")
+    members = []
+    unclassified = []
+    try:
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdecimal():
+                continue
+            try:
+                text = (entry / "stat").read_bytes()
+            except (FileNotFoundError, ProcessLookupError):
+                # Its group was never established. It could have forked a live
+                # replacement before an external reaper removed this PID.
+                unclassified.append(entry.name)
+                continue
+            # comm is parenthesized and may itself contain spaces or ')'.
+            fields = text.rsplit(b")", 1)[1].split()
+            if int(fields[2]) == group:
+                # A thread-group leader can be Z after pthread_exit while
+                # another thread is still executing. Inspect every task, not
+                # just /proc/<tgid>/stat, before declaring the process exited.
+                try:
+                    tasks = list((entry / "task").iterdir())
+                except (FileNotFoundError, ProcessLookupError):
+                    if (entry / "stat").exists():
+                        raise ValueError("cannot observe process threads") from None
+                    continue
+                observed = []
+                for task in tasks:
+                    if not task.name.isdecimal():
+                        continue
+                    try:
+                        text = (task / "stat").read_bytes()
+                    except (FileNotFoundError, ProcessLookupError):
+                        raise ValueError(
+                            f"incomplete process group observation: listed task {entry.name}/{task.name} disappeared"
+                        ) from None
+                    fields = text.rsplit(b")", 1)[1].split()
+                    if int(fields[2]) != group:
+                        raise ValueError("process group membership changed during observation")
+                    observed.append(
+                        {
+                            "pid": int(entry.name),
+                            "tid": int(task.name),
+                            "parent": int(fields[1]),
+                            "group": int(fields[2]),
+                            "session": int(fields[3]),
+                            "state": fields[0].decode("ascii"),
+                            "start_ticks": int(fields[19]),
+                        }
+                    )
+                if not observed and (entry / "stat").exists():
+                    raise ValueError("cannot observe process threads")
+                members.extend(observed)
+    except (OSError, UnicodeError, IndexError, ValueError) as exc:
+        raise ValueError(f"cannot observe process group {group}: {exc}") from exc
+    if not members or (unclassified and not live_processes(members)):
+        # Distinguish a group that exited during the scan from unreadable or
+        # incomplete procfs evidence. Missing evidence must never qualify a run.
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return []
+        if unclassified:
+            raise ValueError(
+                "incomplete process group observation: unclassified PIDs disappeared: "
+                + ", ".join(unclassified)
+            )
+        raise ValueError(f"cannot observe existing process group {group}")
+    return sorted(members, key=lambda member: (member["pid"], member["tid"]))
+
+
+def live_processes(members: list[dict]) -> list[dict]:
+    # Z and X/x cannot execute or hold live descriptors. Their parents own
+    # reaping; sending SIGKILL cannot remove an already exited zombie.
+    return [member for member in members if member["state"] not in {"Z", "X", "x"}]
+
+
+def process_group_members(group: int) -> list[dict]:
+    """Require a stable terminal group, including tasks created during a scan."""
+    first = _process_group_snapshot(group)
+    if live_processes(first):
+        return first
+    # A worker can fork/start a replacement after procfs lists the directory,
+    # then exit before its stat is read. A second complete scan must not add
+    # any PID/TID identity. Reaping already-terminal members is harmless.
+    second = _process_group_snapshot(group)
+    if live_processes(second):
+        return second
+    identities = {(row["pid"], row["tid"], row["start_ticks"]) for row in first}
+    if any((row["pid"], row["tid"], row["start_ticks"]) not in identities for row in second):
+        raise ValueError("process group membership changed during terminal observation")
+    return second
+
+
+def cleanup_process_group(process: subprocess.Popen, diagnostics: dict) -> None:
+    """Kill a failed command's group and observe completion within five seconds."""
+    deadline = time.monotonic() + 5
+    try:
+        if "observed" not in diagnostics:
+            diagnostics["observed"] = process_group_members(process.pid)
+    except (OSError, ValueError) as exc:
+        diagnostics["observation_error"] = str(exc)
+    diagnostics["cleanup_signal"] = "SIGKILL"
+    try:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=max(0, deadline - time.monotonic()))
+        while True:
+            members = process_group_members(process.pid)
+            diagnostics["after_cleanup"] = members
+            if not live_processes(members):
+                return
+            if time.monotonic() >= deadline:
+                raise ValueError("live test processes remain after SIGKILL")
+            time.sleep(0.01)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        # The command remains failed even when cleanup cannot be established.
+        # Preserve the original failure and the cleanup failure in its log.
+        diagnostics["cleanup_error"] = str(exc)
+
+
 def run_command(command: list[str], root: Path, log: Path, env: dict[str, str]) -> dict:
     timing = {"started_at": utc_now(), "monotonic_start_ns": time.monotonic_ns()}
     with log.open("x", encoding="utf-8") as handle:
         process = subprocess.Popen(
             command, cwd=root, env=env, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True
         )
+        diagnostics = {"group": process.pid}
         try:
             code = process.wait(timeout=1800)
-        except BaseException:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+            # Observation and failed-command cleanup never add qualified time.
+            timing.update(monotonic_end_ns=time.monotonic_ns(), finished_at=utc_now(), exit_code=code)
+            diagnostics["exit_code"] = code
+            diagnostics["observed"] = process_group_members(process.pid)
+            if code != 0:
+                raise ValueError(f"test command failed with exit {code}; see {log.name}")
+            if live_processes(diagnostics["observed"]):
+                # Do not give live descendants a grace period that could turn
+                # an observed leak into a successful regression iteration.
+                raise ValueError(f"test command left a live process group; see {log.name}")
+            timing["seconds"] = validate_clocks(timing)[0]
+            return timing
+        except BaseException as exc:
+            diagnostics["error"] = f"{type(exc).__name__}: {exc}"
+            cleanup_process_group(process, diagnostics)
             raise
-    timing.update(monotonic_end_ns=time.monotonic_ns(), finished_at=utc_now(), exit_code=code)
-    if code != 0:
-        raise ValueError(f"test command failed with exit {code}; see {log.name}")
-    try:
-        os.killpg(process.pid, 0)
-    except ProcessLookupError:
-        timing["seconds"] = validate_clocks(timing)[0]
-        return timing
-    os.killpg(process.pid, signal.SIGKILL)
-    raise ValueError(f"test command left a live process group; see {log.name}")
+        finally:
+            handle.write("\nPROCESS_GROUP_DIAGNOSTICS " + json.dumps(diagnostics, sort_keys=True) + "\n")
 
 
 def environment(root: Path, repo: str) -> str:

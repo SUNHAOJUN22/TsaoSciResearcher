@@ -216,7 +216,9 @@ def plan_structure_property(spec: Mapping[str, Any]) -> dict[str, Any]:
     }
 
     findings = [QualityFinding("PASS", "SP-CHAIN", "Structure, mediator and property are all explicit.")]
-    if len(evidence) < 2:
+    # Count normalized labels without rewriting the supplied evidence text.
+    evidence_classes = {" ".join(item.casefold().split()) for item in evidence}
+    if len(evidence_classes) < 2:
         findings.append(
             QualityFinding("WARN", "SP-EVIDENCE", "The chain has fewer than two evidence classes.")
         )

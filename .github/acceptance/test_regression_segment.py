@@ -28,12 +28,399 @@ from regression_segment import (
     main,
     normalize_argv,
     normalized_commands,
+    process_group_members,
+    run_command,
     source_check,
     validate_previous,
     write_json,
 )
 from strict_json import loads as strict_json_loads
 from verify_segments import verified_elapsed, verify
+
+
+@unittest.skipUnless(sys.platform == "linux", "acceptance process observation uses Linux procfs")
+class ProcessGroupTests(unittest.TestCase):
+    """Use an isolated child subreaper so real zombie fixtures remain observable."""
+
+    def command_fixture(self, kind):
+        helper = str(Path(__file__).resolve().parent)
+        wrapper = textwrap.dedent(
+            """
+            import ctypes, json, os, signal, sys, tempfile, time
+            from pathlib import Path
+            from unittest.mock import patch
+            sys.path.insert(0, sys.argv[1])
+            from regression_segment import run_command
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.prctl(36, 1, 0, 0, 0) != 0:
+                raise OSError(ctypes.get_errno(), 'cannot create isolated child subreaper')
+            kind = sys.argv[2]
+            result = {}
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                pidfile = root / 'child.pid'
+                readyfile = root / 'ready'
+                child_action = 'os._exit(0)' if kind == 'zombie' else 'time.sleep(30)'
+                if kind == 'stopped':
+                    child_action = 'os.kill(os.getpid(), signal.SIGSTOP)'
+                if kind == 'threaded':
+                    child_action = ('threading.Thread(target=lambda:time.sleep(30),daemon=True).start(); '
+                                    'ctypes.CDLL(None).pthread_exit(None)')
+                child_state = 'Z' if kind in ('zombie', 'threaded') else ('T' if kind == 'stopped' else 'S')
+                code = ('import os,time,pathlib,signal,threading,ctypes\\np=os.fork()\\nif p==0:\\n '
+                        + child_action + '\\n os._exit(0)\\npathlib.Path('
+                        + repr(str(pidfile)) + ').write_text(str(p))\\n'
+                        + 'stat=pathlib.Path(f"/proc/{p}/stat")\\nend=time.monotonic()+5\\n'
+                        + 'while stat.read_text().rsplit(")",1)[1].split()[0]!=' + repr(child_state)
+                        + ' and time.monotonic()<end: time.sleep(0.005)\\npathlib.Path('
+                        + repr(str(readyfile)) + ').touch()\\ntime.sleep('
+                        + ('30' if kind == 'timeout' else '0.02') + ')\\nos._exit('
+                        + ('7' if kind == 'failed' else '0') + ')')
+                try:
+                    import subprocess
+                    original_wait = subprocess.Popen.wait
+                    def bounded_wait(process, timeout=None):
+                        if kind == 'timeout' and timeout == 1800:
+                            deadline = time.monotonic() + 5
+                            while not readyfile.exists():
+                                if time.monotonic() >= deadline:
+                                    raise RuntimeError('fixture did not become ready')
+                                time.sleep(0.005)
+                            timeout = 0.08
+                        return original_wait(process, timeout=timeout)
+                    with patch('regression_segment.subprocess.Popen.wait', bounded_wait):
+                        result['timing'] = run_command([sys.executable, '-c', code], root,
+                                                       root / 'command.log', dict(os.environ))
+                except Exception as error:
+                    result['error'] = str(error)
+                finally:
+                    child = int(pidfile.read_text())
+                    stat = Path(f'/proc/{child}/stat')
+                    result['child_state'] = stat.read_text().rsplit(')', 1)[1].split()[0] if stat.exists() else None
+                    task_root = stat.parent / 'task'
+                    result['thread_states'] = {}
+                    if task_root.exists():
+                        for task in task_root.iterdir():
+                            try:
+                                result['thread_states'][task.name] = (task / 'stat').read_bytes().rsplit(b')',1)[1].split()[0].decode()
+                            except (FileNotFoundError, ProcessLookupError):
+                                pass
+                    result['log'] = (root / 'command.log').read_text()
+                    try:
+                        os.kill(child, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        os.waitpid(child, 0)
+                    except ChildProcessError:
+                        pass
+            print(json.dumps(result))
+            """
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", wrapper, helper, kind],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_exited_zombie_is_not_a_live_test_process(self):
+        result = self.command_fixture("zombie")
+        self.assertNotIn("error", result)
+        self.assertEqual(result["child_state"], "Z")
+        self.assertEqual(result["timing"]["exit_code"], 0)
+        self.assertGreater(result["timing"]["seconds"], 0)
+
+    def test_nonzero_leader_still_terminates_live_descendant(self):
+        result = self.command_fixture("failed")
+        self.assertIn("exit 7", result["error"])
+        self.assertNotIn("timing", result)
+        self.assertIn(result["child_state"], (None, "Z", "X", "x"))
+
+    def test_successful_leader_cannot_leave_a_live_descendant(self):
+        result = self.command_fixture("live")
+        self.assertIn("live process group", result["error"])
+        self.assertNotIn("timing", result)
+        self.assertIn(result["child_state"], (None, "Z", "X", "x"))
+
+    def test_process_diagnostics_survive_failure(self):
+        result = self.command_fixture("live")
+        self.assertIn("PROCESS_GROUP_DIAGNOSTICS", result["log"])
+        self.assertIn('"state": "S"', result["log"])
+        self.assertIn('"cleanup_signal": "SIGKILL"', result["log"])
+
+    def test_stopped_descendant_is_alive_and_rejected(self):
+        result = self.command_fixture("stopped")
+        self.assertIn("live process group", result["error"])
+        self.assertIn('"state": "T"', result["log"])
+        self.assertIn(result["child_state"], (None, "Z", "X", "x"))
+
+    def test_zombie_thread_group_leader_does_not_hide_a_live_thread(self):
+        result = self.command_fixture("threaded")
+        self.assertIn("live process group", result["error"])
+        self.assertNotIn("timing", result)
+        diagnostics = json.loads(result["log"].split("PROCESS_GROUP_DIAGNOSTICS ", 1)[1])
+        observed = diagnostics["observed"]
+        self.assertTrue(any(row["pid"] == row["tid"] and row["state"] == "Z" for row in observed))
+        self.assertTrue(any(row["pid"] != row["tid"] and row["state"] == "S" for row in observed))
+        self.assertTrue(all(state in {"Z", "X", "x"} for state in result["thread_states"].values()))
+
+    def test_timeout_cleans_up_leader_and_descendant(self):
+        result = self.command_fixture("timeout")
+        self.assertIn("timed out", result["error"])
+        self.assertNotIn("timing", result)
+        self.assertIn(result["child_state"], (None, "Z", "X", "x"))
+        self.assertIn('"cleanup_signal": "SIGKILL"', result["log"])
+
+    def test_missing_procfs_members_cannot_qualify_existing_group(self):
+        with (
+            patch("regression_segment.os.killpg"),
+            patch.object(Path, "iterdir", return_value=iter([])),
+            self.assertRaisesRegex(ValueError, "cannot observe existing process group"),
+        ):
+            process_group_members(12345)
+
+    def test_unreadable_procfs_cannot_qualify_existing_group(self):
+        with (
+            patch("regression_segment.os.killpg"),
+            patch.object(Path, "iterdir", return_value=iter([Path("/proc/12345")])),
+            patch.object(Path, "read_bytes", side_effect=PermissionError("fixture denial")),
+            self.assertRaisesRegex(ValueError, "cannot observe process group"),
+        ):
+            process_group_members(12345)
+
+    def test_missing_thread_evidence_cannot_qualify_existing_process(self):
+        fields = [b"Z", b"8", b"12345", b"12345", *([b"0"] * 15), b"42"]
+        with (
+            patch("regression_segment.os.killpg"),
+            patch.object(Path, "iterdir", side_effect=[iter([Path("/proc/12346")]), iter([])]),
+            patch.object(Path, "read_bytes", return_value=b"12346 (worker) " + b" ".join(fields)),
+            patch.object(Path, "exists", return_value=True),
+            self.assertRaisesRegex(ValueError, "cannot observe process threads"),
+        ):
+            process_group_members(12345)
+
+    def test_missing_task_directory_cannot_hide_an_existing_process(self):
+        fields = [b"Z", b"8", b"12345", b"12345", *([b"0"] * 15), b"42"]
+        with (
+            patch("regression_segment.os.killpg"),
+            patch.object(Path, "iterdir", side_effect=[iter([Path("/proc/12346")]), FileNotFoundError()]),
+            patch.object(Path, "read_bytes", return_value=b"12346 (worker) " + b" ".join(fields)),
+            patch.object(Path, "exists", return_value=True),
+            self.assertRaisesRegex(ValueError, "cannot observe process threads"),
+        ):
+            process_group_members(12345)
+
+    def test_procfs_comm_may_contain_parentheses_spaces_and_non_utf8(self):
+        fields = [b"S", b"8", b"12345", b"12345", *([b"0"] * 15), b"42"]
+        with (
+            patch("regression_segment.os.killpg"),
+            patch.object(
+                Path,
+                "iterdir",
+                side_effect=[iter([Path("/proc/12346")]), iter([Path("/proc/12346/task/12346")])],
+            ),
+            patch.object(
+                Path,
+                "read_bytes",
+                return_value=b"12346 (worker ) " + bytes([255]) + b") " + b" ".join(fields),
+            ),
+        ):
+            self.assertEqual(
+                process_group_members(12345),
+                [
+                    {
+                        "pid": 12346,
+                        "tid": 12346,
+                        "parent": 8,
+                        "group": 12345,
+                        "session": 12345,
+                        "state": "S",
+                        "start_ticks": 42,
+                    }
+                ],
+            )
+
+    def test_unreadable_members_never_turn_a_successful_leader_into_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                patch("regression_segment.process_group_members", side_effect=ValueError("no evidence")),
+                self.assertRaisesRegex(ValueError, "no evidence"),
+            ):
+                run_command([sys.executable, "-c", "pass"], root, root / "command.log", dict(os.environ))
+            log = (root / "command.log").read_text()
+            self.assertIn('"exit_code": 0', log)
+            self.assertIn('"cleanup_error": "no evidence"', log)
+
+    def test_success_without_descendants_remains_valid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timing = run_command(
+                [sys.executable, "-c", "print('complete')"], root, root / "command.log", dict(os.environ)
+            )
+            self.assertEqual(timing["exit_code"], 0)
+            self.assertGreater(timing["seconds"], 0)
+            self.assertIn("complete", (root / "command.log").read_text())
+
+
+@unittest.skipUnless(sys.platform == "linux", "acceptance process observation uses Linux procfs")
+class ProcessHandoffTests(unittest.TestCase):
+    def handoff_fixture(self, kind, handoffs=1):
+        wrapper = textwrap.dedent(
+            """
+            import ctypes,json,os,signal,sys,tempfile,time
+            from pathlib import Path
+            from unittest.mock import patch
+            sys.path.insert(0,sys.argv[1])
+            from regression_segment import run_command
+            if ctypes.CDLL(None,use_errno=True).prctl(36,1,0,0,0) != 0:
+                raise RuntimeError('cannot create isolated child subreaper')
+            kind=sys.argv[2]
+            handoffs=int(sys.argv[3])
+            result={}
+            with tempfile.TemporaryDirectory() as directory:
+                root=Path(directory)
+                pidfile,trigger,ready=(root/name for name in ('child.pid','handoff','replacement'))
+                code=f'''
+            import ctypes,os,threading,time
+            from pathlib import Path
+            trigger=Path({str(trigger)!r})
+            ready=Path({str(ready)!r})
+            pid=os.fork()
+            if pid==0:
+                def first(stage):
+                    if stage:
+                        Path(str(ready)+'.'+str(stage)).write_text(str(os.getpid()))
+                    if stage=={handoffs}:
+                        time.sleep(30)
+                        return
+                    while not Path(str(trigger)+'.'+str(stage)).exists(): time.sleep(0.001)
+                    if {kind!r}=='thread':
+                        threading.Thread(target=first,args=(stage+1,),daemon=True).start()
+                    else:
+                        if os.fork()==0:
+                            first(stage+1)
+                        os._exit(0)
+                if {kind!r}=='thread':
+                    threading.Thread(target=first,args=(0,),daemon=True).start()
+                    ctypes.CDLL(None).pthread_exit(None)
+                else:
+                    first(0)
+                os._exit(99)
+            Path({str(pidfile)!r}).write_text(str(pid))
+            deadline=time.monotonic()+5
+            if {kind!r}=='thread':
+                stat=Path(f'/proc/{{pid}}/stat')
+                while stat.read_bytes().rsplit(b')',1)[1].split()[0] != b'Z':
+                    if time.monotonic()>deadline: raise RuntimeError('leader did not exit')
+                    time.sleep(0.001)
+            os._exit(0)
+            '''
+                original_iterdir=Path.iterdir
+                triggered=0
+                def state(pid):
+                    try:
+                        return Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')',1)[1].split()[0].decode()
+                    except (FileNotFoundError,ProcessLookupError):
+                        return None
+                def controlled_iterdir(path):
+                    global triggered
+                    snapshot=list(original_iterdir(path))
+                    if pidfile.exists() and triggered<handoffs:
+                        child=int(pidfile.read_text())
+                        target=Path(f'/proc/{child}/task') if kind=='thread' else Path('/proc')
+                        if path==target:
+                            stage=triggered
+                            triggered+=1
+                            old=[entry for entry in snapshot if entry.name != str(child)] if kind=='thread' else []
+                            old_pid=int(Path(str(ready)+'.'+str(stage)).read_text()) if stage else child
+                            Path(str(trigger)+'.'+str(stage)).touch()
+                            next_ready=Path(str(ready)+'.'+str(stage+1))
+                            deadline=time.monotonic()+5
+                            while not next_ready.exists() or any(entry.exists() for entry in old) or state(old_pid)!='Z':
+                                if time.monotonic()>deadline: raise RuntimeError('handoff did not complete')
+                                time.sleep(0.001)
+                            if kind=='process' and stage:
+                                os.waitpid(old_pid,0)
+                            result['handoff_observed']=True
+                    return iter(snapshot)
+                try:
+                    with patch.object(Path,'iterdir',controlled_iterdir):
+                        result['timing']=run_command([sys.executable,'-c',code],root,root/'run.log',dict(os.environ))
+                except Exception as error:
+                    result['error']=str(error)
+                finally:
+                    result['log']=(root/'run.log').read_text()
+                    diagnostics=json.loads(result['log'].split('PROCESS_GROUP_DIAGNOSTICS ',1)[1])
+                    try:
+                        os.killpg(diagnostics['group'],signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    while True:
+                        try:
+                            os.waitpid(-1,0)
+                        except ChildProcessError:
+                            break
+            print(json.dumps(result))
+            """
+        )
+        helper = str(Path(__file__).resolve().parent)
+        result = subprocess.run(
+            [sys.executable, "-c", wrapper, helper, kind, str(handoffs)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_live_replacement_thread_cannot_escape_a_task_snapshot(self):
+        result = self.handoff_fixture("thread")
+        self.assertTrue(result["handoff_observed"])
+        self.assertIn("incomplete process group observation", result["error"])
+        self.assertNotIn("timing", result)
+        self.assertIn('"state": "S"', result["log"])
+
+    def test_live_replacement_process_cannot_escape_a_proc_snapshot(self):
+        result = self.handoff_fixture("process")
+        self.assertTrue(result["handoff_observed"])
+        self.assertIn("live process group", result["error"])
+        self.assertNotIn("timing", result)
+        self.assertIn('"state": "S"', result["log"])
+
+    def test_two_thread_handoffs_cannot_hide_disappeared_tasks(self):
+        result = self.handoff_fixture("thread", handoffs=2)
+        self.assertTrue(result["handoff_observed"])
+        self.assertIn("incomplete process group observation", result["error"])
+        self.assertNotIn("timing", result)
+        self.assertIn('"cleanup_signal": "SIGKILL"', result["log"])
+
+    def test_two_process_handoffs_cannot_hide_a_reaped_unknown_pid(self):
+        result = self.handoff_fixture("process", handoffs=2)
+        self.assertTrue(result["handoff_observed"])
+        self.assertIn("incomplete process group observation", result["error"])
+        self.assertIn("unclassified PIDs disappeared", result["error"])
+        self.assertNotIn("timing", result)
+        self.assertIn('"cleanup_signal": "SIGKILL"', result["log"])
+
+    def test_terminal_members_may_be_reaped_between_snapshots(self):
+        member = {"pid": 123, "tid": 123, "state": "Z", "start_ticks": 42}
+        with patch("regression_segment._process_group_snapshot", side_effect=[[member], []]):
+            self.assertEqual(process_group_members(123), [])
+
+    def test_new_terminal_identity_requires_a_fresh_observation(self):
+        member = {"pid": 123, "tid": 123, "state": "Z", "start_ticks": 42}
+        replacement = {**member, "start_ticks": 43}
+        with (
+            patch("regression_segment._process_group_snapshot", side_effect=[[member], [replacement]]),
+            self.assertRaisesRegex(ValueError, "membership changed"),
+        ):
+            process_group_members(123)
 
 
 class SegmentTests(unittest.TestCase):

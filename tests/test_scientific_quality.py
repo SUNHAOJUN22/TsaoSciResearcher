@@ -87,6 +87,36 @@ def test_structure_property_plan_warns_when_validation_is_missing() -> None:
     assert {"SP-EVIDENCE", "SP-CONFOUNDERS", "SP-VALIDATION"} <= codes
 
 
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        ["SAXS", "SAXS"],
+        ["SAXS", " SAXS "],
+        ["XRD", "XRD", "XRD"],
+        ["SAXS", "saxs"],
+        ["Raman scattering", "Raman  scattering"],
+    ],
+)
+def test_duplicate_evidence_does_not_count_as_multiple_classes(evidence: list[str]) -> None:
+    result = plan_structure_property(
+        {
+            "structure": "domain size",
+            "mediator": "interface density",
+            "property": "transport",
+            "evidence": evidence,
+            "alternative_explanations": ["thermal history"],
+            "confounders": ["specimen thickness"],
+            "processing_or_intervention": "controlled cooling",
+            "testable_prediction": "interface density covaries with transport",
+            "validation_strategy": "independent characterization",
+            "uncertainty": "replicate dispersion",
+        }
+    )
+    assert result["status"] == "WARN"
+    assert any(row["code"] == "SP-EVIDENCE" for row in result["findings"])
+    assert result["details"]["evidence"] == [item.strip() for item in evidence]
+
+
 def test_causality_guard_blocks_observational_overclaim() -> None:
     result = guard_causal_claim(
         {

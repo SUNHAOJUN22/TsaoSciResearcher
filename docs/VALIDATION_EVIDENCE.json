@@ -6,7 +6,7 @@
     "windows_python_3_12": "PASS"
   },
   "compatibility_scope": "Recorded compatibility results are a prior release baseline. CI-only gates for this source tree remain explicitly NOT_RUN or PARTIAL until an external attestation is created.",
-  "evidence_date": "2026-11-22",
+  "evidence_date": "2026-12-02",
   "gates": {
     "bandit_high_severity": "NOT_RUN",
     "bounded_performance": "LOCAL_PREFLIGHT",
@@ -58,7 +58,7 @@
     "external_attestation": "NOT_AVAILABLE_UNTIL_CI_COMPLETES",
     "publication_parent_commit": null,
     "validated_file_count": 499,
-    "validated_tree_sha256": "eff2d4faf33a606cfbc81008a808e7c205bf45e9f88b348710f9b61c2a98225d",
+    "validated_tree_sha256": "f489c3e5e9f76841e3c0911afa4b93db517efa2c81949c520dd4e7dee0e6f889",
     "workflow_job_id": null,
     "workflow_run_attempt": null,
     "workflow_run_id": null
