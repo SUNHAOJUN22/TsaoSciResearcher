@@ -44,6 +44,8 @@ def main() -> None:
             "tsao_researcher/data/capabilities/extensions.json",
             "tsao_researcher/data/capabilities/discovery-index.json",
             "tsao_researcher/data/routing/router-rules-v2.json",
+            "tsao_researcher/data/schemas/execution-receipt.schema.json",
+            "tsao_researcher/data/schemas/reproducibility-capsule.schema.json",
         }
         missing_runtime = sorted(required_runtime - names)
         if missing_runtime:
@@ -76,6 +78,8 @@ def main() -> None:
             "/tsao_researcher/data/capabilities/extensions.json",
             "/tsao_researcher/data/capabilities/discovery-index.json",
             "/tsao_researcher/data/routing/router-rules-v2.json",
+            "/tsao_researcher/data/schemas/execution-receipt.schema.json",
+            "/tsao_researcher/data/schemas/reproducibility-capsule.schema.json",
         )
         for suffix in required_suffixes:
             if not any(name.endswith(suffix) for name in names):

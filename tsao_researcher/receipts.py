@@ -9,6 +9,7 @@ from typing import Any
 
 import yaml
 
+from ._provenance_schema import validate_provenance
 from .errors import IntegrityError, ValidationError
 from .input_snapshots import snapshot_inputs, verify_input_snapshots
 from .io import (
@@ -179,6 +180,7 @@ def record_receipt(
         "recorded_at": utc_now(),
         "truth_boundary": "This receipt records supplied execution evidence; it does not grant scientific acceptance.",
     }
+    validate_provenance(receipt, "execution-receipt.schema.json", "execution receipt")
     relative_receipt = RECEIPT_LOG
     with exclusive_lock(state_root / "state" / ".mutation.lock"):
         project = load_project(state_root)
@@ -360,6 +362,10 @@ def verify_receipts(root: str | Path) -> dict[str, Any]:
             if candidate.stat().st_size != output.get("size_bytes") or sha256_file(candidate) != output.get("sha256"):  # fmt: skip
                 raise IntegrityError(f"execution output checksum mismatch: {relative}")
             output_count += 1
+        try:
+            validate_provenance(receipt, "execution-receipt.schema.json", "execution receipt")
+        except ValidationError as exc:
+            raise IntegrityError(str(exc)) from exc
     if actual_ids != registered:
         raise IntegrityError("project execution_receipts registry does not match receipt log order")
     return {

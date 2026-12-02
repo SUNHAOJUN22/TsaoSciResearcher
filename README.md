@@ -184,6 +184,8 @@ $$
 
 A digest proves consistency of bytes against the recorded manifest. It cannot prove that an external engine produced them or that the reported physics is correct. Metadata capsules exclude raw `data`, `figures` and `artifacts`; full capsules include retained input snapshots. Choose the mode according to the evidence transfer required.
 
+Receipt and capsule verification enforce their packaged JSON Schemas, including required timestamp metadata. Capsule verification also checks the declared total byte count against the archived project payloads, requires matching project statuses and receipt counts across verification summaries, and checks that successful plus failed receipts equal the total. A recomputed, unsigned capsule ID does not authenticate its source. These checks do not impose a freshness deadline, rewrite historical receipts, or turn a supplied execution declaration into independently authenticated execution evidence. Exports rejected by these validation checks leave an existing archive and its checksum sidecar unchanged.
+
 ### Event chain, legal transitions and declared approvals
 
 Each event includes its predecessor hash in the canonical body:

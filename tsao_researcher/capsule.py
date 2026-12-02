@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from ._provenance_schema import validate_provenance
 from .errors import IntegrityError, ValidationError
 from .io import (
     _decode_json,
@@ -317,6 +318,7 @@ def verify_capsule(path: str | Path) -> dict[str, Any]:
         ):
             raise IntegrityError("capsule file inventory is invalid")
         normalized: list[dict[str, Any]] = []
+        project_bytes = 0
         record_paths: set[str] = set()
         expected_names = {"capsule/manifest.json"}
         for record in records:
@@ -335,6 +337,7 @@ def verify_capsule(path: str | Path) -> dict[str, Any]:
             digest = hashlib.sha256(payload).hexdigest()
             if record.get("size_bytes") != len(payload) or record.get("sha256") != digest:
                 raise IntegrityError(f"capsule checksum mismatch: {relative}")
+            project_bytes += len(payload)
             normalized.append(record)
         if names != expected_names:
             extras = sorted(names - expected_names)
@@ -347,6 +350,22 @@ def verify_capsule(path: str | Path) -> dict[str, Any]:
         expected_id = "CAP-" + hashlib.sha256(canonical_json(base).encode("utf-8")).hexdigest()[:24]
         if capsule_id != expected_id:
             raise IntegrityError("capsule identifier does not match manifest")
+        # Keep bounded inventory and payload checks ahead of full metadata
+        # validation, including their existing specific integrity diagnostics.
+        try:
+            validate_provenance(manifest, "reproducibility-capsule.schema.json", "capsule manifest")
+        except ValidationError as exc:
+            raise IntegrityError(str(exc)) from exc
+        if manifest["total_bytes"] != project_bytes:
+            raise IntegrityError("capsule total_bytes does not match project payloads")
+        state_summary = manifest["state_verification"]
+        receipt_summary = manifest["receipt_verification"]
+        if manifest["project_status"] != state_summary["status"]:
+            raise IntegrityError("capsule project_status does not match state verification")
+        if receipt_summary["receipts"] != receipt_summary["successful"] + receipt_summary["failed"]:
+            raise IntegrityError("capsule receipt total does not match successful and failed counts")
+        if state_summary["execution_receipts"] != receipt_summary["receipts"]:
+            raise IntegrityError("capsule state and receipt verification counts do not match")
     return {
         "valid": True,
         "capsule_id": manifest["capsule_id"],

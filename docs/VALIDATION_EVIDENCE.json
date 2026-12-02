@@ -57,8 +57,8 @@
     "evidence_generated_from_commit": null,
     "external_attestation": "NOT_AVAILABLE_UNTIL_CI_COMPLETES",
     "publication_parent_commit": null,
-    "validated_file_count": 499,
-    "validated_tree_sha256": "b7474ebb2bf5e3d33f11b057ace26d147b19c6415ca594d7a2cc4d1e17f1bfdf",
+    "validated_file_count": 502,
+    "validated_tree_sha256": "610b54a4b238ff87e5c23b049a848c431e980fd691759001b04c1402f2fb63d3",
     "workflow_job_id": null,
     "workflow_run_attempt": null,
     "workflow_run_id": null

@@ -20,6 +20,10 @@ MAPPINGS = {
     ROOT / "routing/router-rules-v2.json": ROOT / "tsao_researcher/data/routing/router-rules-v2.json",
     ROOT / "schemas/v2/mathematical-contract-registry.schema.json": ROOT
     / "tsao_researcher/data/schemas/mathematical-contract-registry.schema.json",
+    ROOT / "schemas/v2/execution-receipt.schema.json": ROOT
+    / "tsao_researcher/data/schemas/execution-receipt.schema.json",
+    ROOT / "schemas/v2/reproducibility-capsule.schema.json": ROOT
+    / "tsao_researcher/data/schemas/reproducibility-capsule.schema.json",
 }
 
 

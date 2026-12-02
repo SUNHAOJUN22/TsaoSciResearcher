@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import zipfile
 from pathlib import Path
+from typing import Any
 
 import jsonschema
 import pytest
@@ -10,7 +12,7 @@ import pytest
 from tsao_researcher.capsule import export_capsule, verify_capsule
 from tsao_researcher.errors import IntegrityError, ValidationError
 from tsao_researcher.handoff import create_handoff
-from tsao_researcher.io import sha256_file
+from tsao_researcher.io import canonical_json, sha256_file
 from tsao_researcher.receipts import record_receipt, verify_receipts
 from tsao_researcher.state import initialize, verify
 
@@ -61,6 +63,207 @@ def test_receipt_record_and_verify(tmp_path: Path) -> None:
     receipt = json.loads((project / "execution-receipts.jsonl").read_text(encoding="utf-8").strip())
     schema = json.loads((ROOT / "schemas/v2/execution-receipt.schema.json").read_text(encoding="utf-8"))
     jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker()).validate(receipt)
+
+
+@pytest.mark.parametrize("consumer", ["receipt", "project", "capsule-export"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "MISSING",
+        None,
+        False,
+        {},
+        "not-a-timestamp",
+        "2026-11-01T00:00:00",
+        "2026-02-30T00:00:00Z",
+        "2026-11-01T00:00:00+05:90",
+    ],
+)
+def test_recorded_at_is_required_valid_provenance(tmp_path: Path, consumer: str, value: object) -> None:
+    project = _project(tmp_path)
+    ledger = project / "execution-receipts.jsonl"
+    receipt = json.loads(ledger.read_text(encoding="utf-8"))
+    if value == "MISSING":
+        receipt.pop("recorded_at")
+    else:
+        receipt["recorded_at"] = value
+    ledger.write_text(json.dumps(receipt) + "\n", encoding="utf-8")
+    before = ledger.read_bytes()
+    destination = tmp_path / "invalid-receipt.zip"
+    with pytest.raises(IntegrityError, match="recorded_at"):
+        if consumer == "receipt":
+            verify_receipts(project)
+        elif consumer == "project":
+            verify(project)
+        else:
+            export_capsule(project, destination, mode="full")
+    assert ledger.read_bytes() == before
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("mode", ["metadata", "full"])
+@pytest.mark.parametrize(
+    "recorded_at",
+    ["2000-01-01T00:00:00Z", "2099-12-31T23:59:59.123456+05:30", "2026-07-24t00:15:00z"],
+)
+def test_generated_provenance_preserves_declared_times_and_historical_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, recorded_at: str
+) -> None:
+    from tsao_researcher import receipts as receipt_module
+
+    monkeypatch.setattr(receipt_module, "utc_now", lambda: recorded_at)
+    project = _project(tmp_path)
+    ledger = project / "execution-receipts.jsonl"
+    before = ledger.read_bytes()
+    receipt = json.loads(before)
+    assert receipt["recorded_at"] == recorded_at
+    (project / "data/input.dat").write_bytes(b"later working input")
+    assert verify_receipts(project)["valid"] is True
+    assert verify(project)["valid"] is True
+    archive = tmp_path / f"valid-{mode}.zip"
+    export_capsule(project, archive, mode=mode)
+    assert verify_capsule(archive)["valid"] is True
+    assert ledger.read_bytes() == before
+    with zipfile.ZipFile(archive) as handle:
+        assert handle.read("capsule/project/execution-receipts.jsonl") == before
+        if mode == "full":
+            retained = receipt["input_snapshots"][0]["snapshot_path"]
+            assert handle.read(f"capsule/project/{retained}") == b"input"
+
+
+def test_receipt_producer_rejects_non_schema_time_without_rewriting_ledgers(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    paths = [project / name for name in ("execution-receipts.jsonl", "project.yaml", "artifacts.jsonl")]
+    before = [path.read_bytes() for path in paths]
+    with pytest.raises(ValidationError, match="started_at"):
+        record_receipt(
+            project,
+            "computation/job.json",
+            "synthetic-test-engine",
+            ["not-executed"],
+            0,
+            ["computation/result.out"],
+            "2026-07-24 00:00:00Z",
+            "2026-07-24T00:10:00Z",
+        )
+    assert [path.read_bytes() for path in paths] == before
+
+
+def _rewrite_capsule_manifest(original: Path, target: Path, change: str) -> None:
+    with zipfile.ZipFile(original) as source:
+        manifest: dict[str, Any] = json.loads(source.read("capsule/manifest.json"))
+        if change == "missing-software":
+            manifest.pop("software")
+        elif change == "unknown-mode":
+            manifest["mode"] = "invented-mode"
+        elif change == "wrong-total":
+            manifest["total_bytes"] = 1
+        elif change == "empty-inventory":
+            manifest.update(
+                files=[], file_count=0, total_bytes=0, tree_sha256=hashlib.sha256(b"").hexdigest()
+            )
+        elif change == "invalid-verification":
+            manifest["state_verification"]["valid"] = False
+        elif change == "invalid-project-time":
+            manifest["project_created_at"] = "not-a-timestamp"
+        elif change == "unknown-property":
+            manifest["unrecognized"] = "not part of the declared format"
+        elif change == "contradictory-project-status":
+            manifest["project_status"] = "accepted"
+        elif change == "inconsistent-receipt-total":
+            manifest["receipt_verification"]["successful"] = 2
+        elif change == "conflicting-receipt-counts":
+            manifest["state_verification"]["execution_receipts"] = 2
+        else:
+            raise AssertionError(change)
+        identity = dict(manifest)
+        identity.pop("capsule_id")
+        manifest["capsule_id"] = "CAP-" + hashlib.sha256(canonical_json(identity).encode()).hexdigest()[:24]
+        with zipfile.ZipFile(target, "w") as archive:
+            for info in source.infolist():
+                if change == "empty-inventory" and info.filename != "capsule/manifest.json":
+                    continue
+                payload = (
+                    canonical_json(manifest).encode()
+                    if info.filename == "capsule/manifest.json"
+                    else source.read(info.filename)
+                )
+                archive.writestr(info, payload)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing-software",
+        "unknown-mode",
+        "wrong-total",
+        "empty-inventory",
+        "invalid-verification",
+        "invalid-project-time",
+        "unknown-property",
+        "contradictory-project-status",
+        "inconsistent-receipt-total",
+        "conflicting-receipt-counts",
+    ],
+)
+def test_self_consistent_capsule_id_does_not_validate_malformed_metadata(tmp_path: Path, change: str) -> None:
+    project = _project(tmp_path)
+    original, malformed = tmp_path / "original.zip", tmp_path / "malformed.zip"
+    export_capsule(project, original, mode="full")
+    before = original.read_bytes()
+    _rewrite_capsule_manifest(original, malformed, change)
+    with pytest.raises(IntegrityError):
+        verify_capsule(malformed)
+    assert original.read_bytes() == before
+
+
+def test_invalid_project_metadata_cannot_replace_published_capsule(tmp_path: Path) -> None:
+    import yaml
+
+    project = _project(tmp_path)
+    archive = tmp_path / "published.zip"
+    result = export_capsule(project, archive, mode="full")
+    sidecar = Path(result["sidecar"])
+    before = archive.read_bytes(), sidecar.read_bytes()
+    project_path = project / "project.yaml"
+    metadata = yaml.safe_load(project_path.read_text(encoding="utf-8"))
+    metadata["created_at"] = "not-a-timestamp"
+    project_path.write_text(yaml.safe_dump(metadata), encoding="utf-8")
+    with pytest.raises(IntegrityError, match="project_created_at"):
+        export_capsule(project, archive, mode="full")
+    assert (archive.read_bytes(), sidecar.read_bytes()) == before
+
+
+@pytest.mark.parametrize("mode", ["metadata", "full"])
+def test_capsule_preserves_mixed_successful_and_failed_receipts(tmp_path: Path, mode: str) -> None:
+    project = _project(tmp_path)
+    record_receipt(
+        project,
+        "computation/job.json",
+        "synthetic-test-engine",
+        ["not-executed"],
+        17,
+        [],
+        "2026-07-24T01:00:00Z",
+        "2026-07-24T01:00:02Z",
+    )
+    ledger = project / "execution-receipts.jsonl"
+    before = ledger.read_bytes()
+    archive = tmp_path / f"mixed-{mode}.zip"
+    export_capsule(project, archive, mode=mode)
+    assert verify_capsule(archive)["valid"] is True
+    with zipfile.ZipFile(archive) as handle:
+        manifest = json.loads(handle.read("capsule/manifest.json"))
+        assert manifest["state_verification"]["execution_receipts"] == 2
+        assert manifest["receipt_verification"] == {
+            "valid": True,
+            "receipts": 2,
+            "verified_outputs": 1,
+            "successful": 1,
+            "failed": 1,
+        }
+        assert handle.read("capsule/project/execution-receipts.jsonl") == before
+    assert ledger.read_bytes() == before
 
 
 def test_receipt_detects_output_tampering(tmp_path: Path) -> None:
