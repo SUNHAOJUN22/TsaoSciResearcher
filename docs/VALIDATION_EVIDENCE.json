@@ -58,7 +58,7 @@
     "external_attestation": "NOT_AVAILABLE_UNTIL_CI_COMPLETES",
     "publication_parent_commit": null,
     "validated_file_count": 499,
-    "validated_tree_sha256": "f489c3e5e9f76841e3c0911afa4b93db517efa2c81949c520dd4e7dee0e6f889",
+    "validated_tree_sha256": "b7474ebb2bf5e3d33f11b057ace26d147b19c6415ca594d7a2cc4d1e17f1bfdf",
     "workflow_job_id": null,
     "workflow_run_attempt": null,
     "workflow_run_id": null
