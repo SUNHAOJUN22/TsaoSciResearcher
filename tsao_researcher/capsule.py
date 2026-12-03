@@ -12,12 +12,17 @@ import stat
 import tempfile
 import zipfile
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ._provenance_schema import validate_provenance
 from .errors import IntegrityError, ValidationError
+from .input_snapshots import input_manifest
 from .io import (
+    MAX_JSONL_RECORD_BYTES,
+    MAX_JSONL_RECORDS,
+    MAX_TEXT_BYTES,
     _decode_json,
     _reject_symlink_components,
     atomic_write_text,
@@ -25,9 +30,17 @@ from .io import (
     exclusive_lock,
     sha256_file,
 )
-from .receipts import verify_receipts
-from .state import load_project, project_root, verify
+from .receipts import _verify_receipt_metadata, verify_receipts
+from .state import (
+    COMPATIBILITY_JSON,
+    COMPATIBILITY_JSONL,
+    load_project,
+    project_root,
+    verify,
+    verify_event_records,
+)
 from .version import __version__
+from .yaml_io import decode_yaml
 
 CAPSULE_SCHEMA_VERSION = "1.0"
 FIXED_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
@@ -135,6 +148,191 @@ def _zip_info(name: str) -> zipfile.ZipInfo:
     info.external_attr = 0o644 << 16
     info.flag_bits |= 0x800
     return info
+
+
+def _archived_text(handle: zipfile.ZipFile, relative: str) -> str:
+    name = f"capsule/project/{relative}"
+    try:
+        if handle.getinfo(name).file_size > MAX_TEXT_BYTES:
+            raise IntegrityError(f"archived metadata exceeds the text-size limit: {relative}")
+        return handle.read(name).decode("utf-8", errors="strict")
+    except (KeyError, UnicodeError) as exc:
+        raise IntegrityError(f"archived metadata is missing or not UTF-8: {relative}") from exc
+
+
+def _archived_jsonl(handle: zipfile.ZipFile, relative: str) -> list[dict[str, Any]]:
+    records = []
+    # Match iter_jsonl's universal newline handling; Unicode separators inside
+    # a JSON string are ordinary payload characters, not record delimiters.
+    for line_number, line in enumerate(StringIO(_archived_text(handle, relative), newline=None), 1):
+        if line_number > MAX_JSONL_RECORDS or len(line.encode("utf-8")) > MAX_JSONL_RECORD_BYTES:
+            raise IntegrityError(f"archived JSONL exceeds the record budget: {relative}")
+        if not line.strip():
+            continue
+        try:
+            record = _decode_json(line)
+        except ValueError as exc:
+            raise IntegrityError(f"invalid archived JSONL: {relative}") from exc
+        if not isinstance(record, dict):
+            raise IntegrityError(f"archived JSONL record must be an object: {relative}")
+        records.append(record)
+    return records
+
+
+def _verify_archived_summary(handle: zipfile.ZipFile, manifest: dict[str, Any]) -> None:
+    """Bind self-described summaries to retained records, without authenticating their author."""
+    try:
+        project = decode_yaml(_archived_text(handle, "project.yaml"))
+    except (ValueError, RecursionError) as exc:
+        raise IntegrityError("invalid archived project.yaml") from exc
+    if not isinstance(project, dict):
+        raise IntegrityError("archived project.yaml must contain a mapping")
+    for field, key in (
+        ("project_id", "project_id"),
+        ("project_status", "status"),
+        ("project_created_at", "created_at"),
+        ("project_updated_at", "updated_at"),
+    ):
+        if manifest[field] != project.get(key):
+            raise IntegrityError(f"capsule {field} does not match archived project.yaml")
+
+    for relative, key in COMPATIBILITY_JSON.items():
+        try:
+            value = _decode_json(_archived_text(handle, relative))
+        except ValueError as exc:
+            raise IntegrityError(f"invalid archived project registry: {relative}") from exc
+        if not isinstance(value, dict) or not isinstance(value.get(key), list):
+            raise IntegrityError(f"invalid archived project registry: {relative}")
+    ledgers = {relative: _archived_jsonl(handle, relative) for relative in COMPATIBILITY_JSONL}
+    event_result = verify_event_records(
+        project, _archived_jsonl(handle, "state/events.jsonl"), ledgers["approvals.jsonl"]
+    )
+    state_summary = manifest["state_verification"]
+    if any(state_summary[field] != value for field, value in event_result.items()):
+        raise IntegrityError("capsule state verification does not match archived events")
+    if state_summary["registries"] != len(COMPATIBILITY_JSON) + len(COMPATIBILITY_JSONL):
+        raise IntegrityError("capsule registry count does not match archived project registries")
+
+    receipts = ledgers["execution-receipts.jsonl"]
+    for receipt in receipts:
+        try:
+            validate_provenance(receipt, "execution-receipt.schema.json", "archived execution receipt")
+        except ValidationError as exc:
+            raise IntegrityError(str(exc)) from exc
+        if receipt["project_id"] != project["project_id"]:
+            raise IntegrityError("archived execution receipt project mismatch")
+        try:
+            _verify_receipt_metadata(receipt)
+        except IntegrityError as exc:
+            raise IntegrityError(f"invalid archived receipt metadata: {exc}") from exc
+    receipt_ids = [receipt["receipt_id"] for receipt in receipts]
+    if len(receipt_ids) != len(set(receipt_ids)) or receipt_ids != project.get("execution_receipts"):
+        raise IntegrityError("archived receipt registry does not match its ledger")
+    expected_receipts = {
+        "valid": True,
+        "receipts": len(receipts),
+        "verified_outputs": sum(len(receipt["outputs"]) for receipt in receipts),
+        "successful": sum(receipt["status"] == "succeeded" for receipt in receipts),
+        "failed": sum(receipt["status"] == "failed" for receipt in receipts),
+    }
+    if manifest["receipt_verification"] != expected_receipts:
+        raise IntegrityError("capsule receipt verification does not match archived receipts")
+    if state_summary["execution_receipts"] != len(receipts):
+        raise IntegrityError("capsule state receipt count does not match archived receipts")
+    _verify_archived_receipt_bindings(handle, manifest, project, receipts)
+
+
+def _verify_archived_receipt_bindings(
+    handle: zipfile.ZipFile,
+    manifest: dict[str, Any],
+    project: dict[str, Any],
+    receipts: list[dict[str, Any]],
+) -> None:
+    """Compare retained payload identities with receipt declarations, after ZIP hashes pass."""
+    inventory = {record["path"]: record for record in manifest["files"]}
+
+    def bound_file(relative: str, digest: str | None = None, size: int | None = None) -> bool:
+        path = _safe_member(f"capsule/project/{relative}")
+        if not relative.strip():
+            raise IntegrityError("archived receipt file path must be nonblank")
+        record = inventory.get(relative)
+        if record is None:
+            # Metadata exports deliberately omit these three directory trees.
+            # Absence is not evidence that their bytes were verified again.
+            if (
+                manifest["mode"] == "metadata"
+                and len(path.parts) > 3
+                and path.parts[2] in METADATA_EXCLUDED_TOP_LEVEL
+            ):
+                return False
+            raise IntegrityError(f"archived receipt payload is missing: {relative}")
+        if (digest is not None and record["sha256"] != digest) or (
+            size is not None and record["size_bytes"] != size
+        ):
+            raise IntegrityError(f"archived receipt payload checksum mismatch: {relative}")
+        return True
+
+    registered_handoffs = project.get("computation_handoffs")
+    if (
+        not isinstance(registered_handoffs, list)
+        or any(not isinstance(value, str) for value in registered_handoffs)
+        or len(registered_handoffs) != len(set(registered_handoffs))
+    ):
+        raise IntegrityError("archived computation handoff registry is invalid")
+    handoffs: dict[str, dict[str, Any]] = {}
+    for relative in registered_handoffs:
+        if not bound_file(relative):
+            continue
+        try:
+            handoff = _decode_json(_archived_text(handle, relative))
+        except ValueError as exc:
+            raise IntegrityError(f"invalid archived computation handoff JSON: {relative}") from exc
+        if not isinstance(handoff, dict) or handoff.get("project_id") != project["project_id"]:
+            raise IntegrityError(f"archived computation handoff project mismatch: {relative}")
+        handoffs[relative] = handoff
+    for receipt in receipts:
+        handoff_path = receipt["handoff_path"]
+        if handoff_path not in registered_handoffs:
+            raise IntegrityError("archived receipt handoff is not registered")
+        retained_handoff = bound_file(handoff_path, receipt["handoff_sha256"])
+        snapshots = receipt["input_snapshots"]
+        try:
+            inputs = input_manifest(
+                [{key: snapshot[key] for key in ("path", "size_bytes", "sha256")} for snapshot in snapshots]
+            )
+            if retained_handoff:
+                handoff = handoffs[handoff_path]
+                if (
+                    handoff.get("handoff_id") != receipt["handoff_id"]
+                    or handoff.get("status") != "ready"
+                    or handoff.get("evidence_level") != "prepared"
+                    or not isinstance(handoff.get("execution_boundary"), dict)
+                    or handoff["execution_boundary"].get("solver_executed") is not False
+                ):
+                    raise IntegrityError(
+                        "archived receipt handoff identity or preparation boundary is invalid"
+                    )
+                inputs = input_manifest(handoff.get("inputs"))
+        except ValueError as exc:
+            raise IntegrityError(f"invalid archived receipt input binding: {exc}") from exc
+        expected_snapshots = [
+            {
+                "path": item["path"],
+                "size_bytes": item["size_bytes"],
+                "sha256": item["sha256"],
+                "snapshot_path": f"artifacts/input-snapshots/{item['sha256']}",
+            }
+            for item in inputs
+        ]
+        if snapshots != expected_snapshots:
+            raise IntegrityError("archived receipt input snapshots do not match their handoff")
+        for snapshot in snapshots:
+            bound_file(snapshot["snapshot_path"], snapshot["sha256"], snapshot["size_bytes"])
+        outputs = receipt["outputs"]
+        if len({output["path"] for output in outputs}) != len(outputs):
+            raise IntegrityError("archived receipt output paths must be unique")
+        for output in outputs:
+            bound_file(output["path"], output["sha256"], output["size_bytes"])
 
 
 def export_capsule(
@@ -366,6 +564,7 @@ def verify_capsule(path: str | Path) -> dict[str, Any]:
             raise IntegrityError("capsule receipt total does not match successful and failed counts")
         if state_summary["execution_receipts"] != receipt_summary["receipts"]:
             raise IntegrityError("capsule state and receipt verification counts do not match")
+        _verify_archived_summary(handle, manifest)
     return {
         "valid": True,
         "capsule_id": manifest["capsule_id"],

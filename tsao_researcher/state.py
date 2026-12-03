@@ -309,7 +309,9 @@ def _timestamp(value: Any) -> datetime:
     return parsed
 
 
-def _verify_approvals(state_root: Path, project: dict[str, Any], events: list[dict[str, Any]]) -> None:
+def _verify_approvals(
+    project: dict[str, Any], events: list[dict[str, Any]], approvals: list[dict[str, Any]]
+) -> None:
     registered = project.get("approvals")
     if (
         not isinstance(registered, list)
@@ -320,7 +322,7 @@ def _verify_approvals(state_root: Path, project: dict[str, Any], events: list[di
     by_hash = {event["event_hash"]: event for event in events}
     references: dict[str, dict[str, Any]] = {}
     ids: set[str] = set()
-    for approval in read_jsonl(state_root / "approvals.jsonl"):
+    for approval in approvals:
         identifier, reference = approval.get("approval_id"), approval.get("reference")
         if (
             not isinstance(identifier, str)
@@ -415,11 +417,26 @@ def verify(root: str | Path) -> dict[str, Any]:
 
     verify_receipts(state_root)
 
+    event_result = verify_event_records(
+        project,
+        list(read_jsonl(state_root / "state" / "events.jsonl")),
+        list(read_jsonl(state_root / "approvals.jsonl")),
+    )
+    return {
+        **event_result,
+        "registries": len(COMPATIBILITY_JSON) + len(COMPATIBILITY_JSONL),
+        "execution_receipts": len(receipt_ids),
+    }
+
+
+def verify_event_records(
+    project: dict[str, Any], events: list[dict[str, Any]], approvals: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Check identical event/approval semantics for a project or archived snapshot."""
     previous_hash: str | None = None
     count = 0
     last_state: str | None = None
     last_timestamp: datetime | None = None
-    events = list(read_jsonl(state_root / "state" / "events.jsonl"))
     for count, event in enumerate(events, 1):
         event_hash = event.get("event_hash")
         body = dict(event)
@@ -457,12 +474,10 @@ def verify(root: str | Path) -> dict[str, Any]:
         raise IntegrityError("project latest_event_hash does not match event-chain head")
     if last_state != project.get("status"):
         raise IntegrityError("project status does not match the final event")
-    _verify_approvals(state_root, project, events)
+    _verify_approvals(project, events, approvals)
     return {
         "valid": True,
         "events": count,
         "head": previous_hash,
         "status": last_state,
-        "registries": len(COMPATIBILITY_JSON) + len(COMPATIBILITY_JSONL),
-        "execution_receipts": len(receipt_ids),
     }

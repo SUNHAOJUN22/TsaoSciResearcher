@@ -214,6 +214,91 @@ def record_receipt(
     return receipt
 
 
+def _verify_receipt_metadata(receipt: dict[str, Any]) -> str:
+    """Check shared receipt declarations without claiming their payload bytes were verified."""
+    receipt_id = str(receipt.get("receipt_id", ""))
+    engine = receipt.get("engine")
+    if (
+        not isinstance(engine, dict)
+        or set(engine) != {"name", "version"}
+        or not isinstance(engine.get("name"), str)
+        or not engine["name"].strip()
+        or (
+            engine["version"] is not None
+            and (not isinstance(engine["version"], str) or not engine["version"].strip())
+        )
+    ):
+        raise IntegrityError(f"execution receipt engine identity invalid: {receipt_id}")
+    command = receipt.get("command")
+    if (
+        not isinstance(command, list)
+        or not command
+        or any(not isinstance(value, str) or "\0" in value for value in command)
+        or not command[0].strip()
+    ):
+        raise IntegrityError(f"execution receipt command argv invalid: {receipt_id}")
+    environment = receipt.get("environment")
+    if not isinstance(environment, dict) or any(
+        not isinstance(key, str) or not key.strip() or not isinstance(value, str)
+        for key, value in environment.items()
+    ):
+        raise IntegrityError(f"execution receipt environment invalid: {receipt_id}")
+    if not isinstance(receipt.get("notes"), str):
+        raise IntegrityError(f"execution receipt notes invalid: {receipt_id}")
+    if not str(receipt.get("truth_boundary", "")).endswith("does not grant scientific acceptance."):
+        raise IntegrityError(f"execution receipt truth boundary invalid: {receipt_id}")
+    try:
+        started = _parse_timestamp(str(receipt.get("started_at", "")), "started_at")
+        finished = _parse_timestamp(str(receipt.get("finished_at", "")), "finished_at")
+    except ValidationError as exc:
+        raise IntegrityError(f"execution receipt timestamp invalid: {receipt_id}") from exc
+    if finished < started:
+        raise IntegrityError(f"execution receipt has negative duration: {receipt_id}")
+    expected_duration = (finished - started).total_seconds()
+    duration = receipt.get("duration_seconds")
+    if isinstance(duration, bool) or not isinstance(duration, (int, float)):
+        raise IntegrityError(f"execution receipt duration must be a finite number: {receipt_id}")
+    try:
+        duration_value = float(duration)
+    except OverflowError as exc:
+        raise IntegrityError(f"execution receipt duration exceeds the finite range: {receipt_id}") from exc
+    if not math.isfinite(duration_value) or duration_value < 0:
+        raise IntegrityError(f"execution receipt duration must be finite and non-negative: {receipt_id}")
+    if abs(duration_value - expected_duration) > 1e-6:
+        raise IntegrityError(f"execution receipt duration mismatch: {receipt_id}")
+    status = receipt.get("status")
+    exit_code = receipt.get("exit_code")
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        raise IntegrityError(f"execution receipt exit_code must be an integer: {receipt_id}")
+    if status == "succeeded":
+        if exit_code != 0 or receipt.get("evidence_level") != "executed":
+            raise IntegrityError(f"successful execution receipt semantics invalid: {receipt_id}")
+    elif status == "failed":
+        if exit_code == 0 or receipt.get("evidence_level") != "failed":
+            raise IntegrityError(f"failed execution receipt semantics invalid: {receipt_id}")
+    else:
+        raise IntegrityError(f"execution receipt status invalid: {receipt_id}")
+    outputs = receipt.get("outputs")
+    if (
+        not isinstance(outputs, list)
+        or len(outputs) > MAX_OUTPUT_FILES
+        or (status == "succeeded" and not outputs)
+    ):
+        raise IntegrityError(f"execution receipt outputs invalid: {receipt_id}")
+    for output in outputs:
+        if not isinstance(output, dict):
+            raise IntegrityError(f"execution receipt output invalid: {receipt_id}")
+        size_bytes = output.get("size_bytes")
+        if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes < 0:
+            raise IntegrityError(
+                f"execution receipt output size must be a non-negative integer: {receipt_id}"
+            )
+        relative = output.get("path")
+        if not isinstance(relative, str) or not relative.strip():
+            raise IntegrityError(f"execution receipt output path invalid: {receipt_id}")
+    return str(status)
+
+
 def verify_receipts(root: str | Path) -> dict[str, Any]:
     """Verify receipt registry, handoff identity, timestamps and output hashes."""
 
@@ -267,90 +352,12 @@ def verify_receipts(root: str | Path) -> dict[str, Any]:
         if receipt.get("handoff_sha256") != sha256_file(handoff_file):
             raise IntegrityError(f"execution receipt handoff checksum mismatch: {receipt_id}")
         verify_input_snapshots(state_root, handoff.get("inputs"), receipt.get("input_snapshots"))
-        engine = receipt.get("engine")
-        if (
-            not isinstance(engine, dict)
-            or set(engine) != {"name", "version"}
-            or not isinstance(engine.get("name"), str)
-            or not engine["name"].strip()
-            or (
-                engine["version"] is not None
-                and (not isinstance(engine["version"], str) or not engine["version"].strip())
-            )
-        ):
-            raise IntegrityError(f"execution receipt engine identity invalid: {receipt_id}")
-        command = receipt.get("command")
-        if (
-            not isinstance(command, list)
-            or not command
-            or any(not isinstance(value, str) or "\0" in value for value in command)
-            or not command[0].strip()
-        ):
-            raise IntegrityError(f"execution receipt command argv invalid: {receipt_id}")
-        environment = receipt.get("environment")
-        if not isinstance(environment, dict) or any(
-            not isinstance(key, str) or not key.strip() or not isinstance(value, str)
-            for key, value in environment.items()
-        ):
-            raise IntegrityError(f"execution receipt environment invalid: {receipt_id}")
-        if not isinstance(receipt.get("notes"), str):
-            raise IntegrityError(f"execution receipt notes invalid: {receipt_id}")
-        if not str(receipt.get("truth_boundary", "")).endswith("does not grant scientific acceptance."):
-            raise IntegrityError(f"execution receipt truth boundary invalid: {receipt_id}")
-        try:
-            started = _parse_timestamp(str(receipt.get("started_at", "")), "started_at")
-            finished = _parse_timestamp(str(receipt.get("finished_at", "")), "finished_at")
-        except ValidationError as exc:
-            raise IntegrityError(f"execution receipt timestamp invalid: {receipt_id}") from exc
-        if finished < started:
-            raise IntegrityError(f"execution receipt has negative duration: {receipt_id}")
-        expected_duration = (finished - started).total_seconds()
-        duration = receipt.get("duration_seconds")
-        if isinstance(duration, bool) or not isinstance(duration, (int, float)):
-            raise IntegrityError(f"execution receipt duration must be a finite number: {receipt_id}")
-        try:
-            duration_value = float(duration)
-        except OverflowError as exc:
-            raise IntegrityError(
-                f"execution receipt duration exceeds the finite range: {receipt_id}"
-            ) from exc
-        if not math.isfinite(duration_value) or duration_value < 0:
-            raise IntegrityError(f"execution receipt duration must be finite and non-negative: {receipt_id}")
-        if abs(duration_value - expected_duration) > 1e-6:
-            raise IntegrityError(f"execution receipt duration mismatch: {receipt_id}")
-        status = receipt.get("status")
-        exit_code = receipt.get("exit_code")
-        if isinstance(exit_code, bool) or not isinstance(exit_code, int):
-            raise IntegrityError(f"execution receipt exit_code must be an integer: {receipt_id}")
-        if status == "succeeded":
-            if exit_code != 0 or receipt.get("evidence_level") != "executed":
-                raise IntegrityError(f"successful execution receipt semantics invalid: {receipt_id}")
-            successful += 1
-        elif status == "failed":
-            if exit_code == 0 or receipt.get("evidence_level") != "failed":
-                raise IntegrityError(f"failed execution receipt semantics invalid: {receipt_id}")
-            failed += 1
-        else:
-            raise IntegrityError(f"execution receipt status invalid: {receipt_id}")
-        outputs = receipt.get("outputs")
-        if (
-            not isinstance(outputs, list)
-            or len(outputs) > MAX_OUTPUT_FILES
-            or (status == "succeeded" and not outputs)
-        ):
-            raise IntegrityError(f"execution receipt outputs invalid: {receipt_id}")
+        status = _verify_receipt_metadata(receipt)
+        successful += status == "succeeded"
+        failed += status == "failed"
         seen_paths: set[str] = set()
-        for output in outputs:
-            if not isinstance(output, dict):
-                raise IntegrityError(f"execution receipt output invalid: {receipt_id}")
-            size_bytes = output.get("size_bytes")
-            if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes < 0:
-                raise IntegrityError(
-                    f"execution receipt output size must be a non-negative integer: {receipt_id}"
-                )
-            relative = output.get("path")
-            if not isinstance(relative, str) or not relative.strip():
-                raise IntegrityError(f"execution receipt output path invalid: {receipt_id}")
+        for output in receipt["outputs"]:
+            relative = output["path"]
             try:
                 candidate = _safe_project_file(state_root, relative, field="output")
             except ValidationError as exc:

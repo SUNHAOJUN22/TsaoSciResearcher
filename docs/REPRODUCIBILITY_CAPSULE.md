@@ -11,6 +11,41 @@ A capsule is a deterministic ZIP containing a manifest and checksum-addressed pr
 
 The exporter rejects symbolic links, path escape, oversized files and unsafe output paths. Verification checks duplicate members, ZIP link modes, expanded-size bounds, every file hash, the tree digest and deterministic capsule ID.
 
+Verification also binds the manifest's project identity, lifecycle state and timestamps
+to the archived `project.yaml`, requires the project registries, and rechecks the
+archived event chain and approval declarations using the live-project rules.
+Event counts, chain head, registry count and receipt statistics must agree with
+their archived source records. Recomputing the public capsule ID and file hashes
+does not make conflicting summaries valid. The original files are read without
+extracting the archive or changing its contents.
+
+Registered handoffs must retain their project identity even before any execution
+receipt exists. They must be present unless metadata mode explicitly excludes
+their directory; a prepared handoff does not require an execution receipt.
+
+Retained handoffs, input snapshots and output files must also match the size and
+SHA-256 identities declared in their execution receipts. Handoff identity,
+prepared status and declared input snapshots must agree across records. A file
+cannot acquire a new identity merely by rebuilding the ZIP manifest. Missing
+receipt payloads are rejected in full mode; metadata mode permits only omissions
+under its explicitly excluded directory trees. Any payload actually retained in
+either mode is checked against its receipt.
+
+Receipt timestamps, duration, engine identity, status and output declarations use
+the same metadata checks as live receipt verification, including its duration
+tolerance and integer output-size requirement.
+
+These checks establish consistency of retained declarations. They do not authenticate
+the author, reviewer or engine, or independently repeat an experiment. In metadata
+mode, receipt output counts describe the recorded export-time verification; raw
+outputs and input snapshots under the excluded directories are not present for
+independent byte verification. Use a full capsule when those bytes are needed.
+
+验证同时核对归档中的项目身份、生命周期状态、时间、事件链、批准声明及回执统计。
+保留的 handoff、输入快照和输出文件还必须匹配回执中的身份与摘要；重新封装 ZIP
+不能消除两者之间的矛盾。metadata 模式仍省略原始数据与输入快照；
+其中的输出计数来自保留的回执记录，不能当作对缺失字节的再次验证。
+
 The ZIP and its `.sha256` sidecar must be outside the managed `.tsao-research/`
 directory, for example `project-full.zip` beside that directory. Exporting inside
 managed state is rejected even for a new path: it could replace project metadata,

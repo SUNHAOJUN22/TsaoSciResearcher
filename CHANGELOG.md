@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bind reproducibility-capsule project identity, lifecycle state, timestamps, event-chain summary and receipt counts to the archived project records. Retained handoff, input-snapshot and output bytes must match their receipts even after the ZIP manifest is rebuilt; event and approval checks use the same rules as live project verification. Metadata exports retain their explicit raw-data omissions. These checks establish internal consistency, not author authentication or scientific acceptance.
 - Enforce reciprocal claim/evidence links in both directions, including registered refutations omitted from a claim's evidence list. Local traceability verification now blocks these omissions instead of certifying a selected subset; complete conflicting graphs remain structurally valid without granting scientific acceptance.
 
 ## 0.7.4 - 2026-08-06
