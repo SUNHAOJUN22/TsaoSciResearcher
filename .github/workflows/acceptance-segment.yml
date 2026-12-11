@@ -57,11 +57,17 @@ jobs:
           path: target
           fetch-depth: 1
           persist-credentials: false
+      - name: Resolve the actual successful phase-one artifact attempt
+        id: phase_one_artifact
+        if: inputs.phase == 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python control/.github/acceptance/resolve_phase_one_artifact.py
       - name: Restore phase-one evidence before the second segment
         if: inputs.phase == 2
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
         with:
-          name: regression-segment-1-${{ inputs.repository }}-${{ github.run_id }}-${{ github.run_attempt }}
+          artifact-ids: ${{ steps.phase_one_artifact.outputs.artifact_id }}
           path: ${{ runner.temp }}/previous
       - name: Set up Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
