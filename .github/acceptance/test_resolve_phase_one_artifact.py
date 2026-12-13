@@ -28,7 +28,10 @@ class SelectPhaseOneArtifactTests(unittest.TestCase):
         wrong_run = self.artifact(11, "AspenOps-Agent", "124", 1)
         wrong_repo = self.artifact(12, "OpenDeepMind_skill", "123", 1)
         good = self.artifact(13, "AspenOps-Agent", "123", 1)
-        self.assertEqual(select_artifact([expired, wrong_run, wrong_repo, good], "AspenOps-Agent", "123"), good)
+        self.assertEqual(
+            select_artifact([expired, wrong_run, wrong_repo, good], "AspenOps-Agent", "123"),
+            good,
+        )
 
     def test_fails_closed_when_missing_or_ambiguous(self):
         with self.assertRaises(ValueError):
