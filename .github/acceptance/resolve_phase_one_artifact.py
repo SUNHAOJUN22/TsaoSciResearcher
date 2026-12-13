@@ -32,7 +32,9 @@ def select_artifact(artifacts: list[dict], repository: str, run_id: str) -> dict
 def fetch_artifacts(repository: str, run_id: str, token: str) -> list[dict]:
     items = []
     for page in range(1, 11):
-        url = f"https://api.github.com/repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100&page={page}"
+        url = (
+            f"https://api.github.com/repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100&page={page}"
+        )
         request = urllib.request.Request(
             url,
             headers={
