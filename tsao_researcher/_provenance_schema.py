@@ -34,7 +34,7 @@ def _is_date_time(value: object) -> bool:
     return True
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=4)
 def _validator(schema_name: str) -> Draft202012Validator:
     from jsonschema import Draft202012Validator, FormatChecker
 

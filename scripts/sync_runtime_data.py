@@ -18,6 +18,9 @@ MAPPINGS = {
     ROOT / "capabilities/v2/capabilities.json": ROOT / "tsao_researcher/data/capabilities/capabilities.json",
     ROOT / "capabilities/v2/extensions.json": ROOT / "tsao_researcher/data/capabilities/extensions.json",
     ROOT / "routing/router-rules-v2.json": ROOT / "tsao_researcher/data/routing/router-rules-v2.json",
+    ROOT / "schemas/claim.schema.json": ROOT / "tsao_researcher/data/schemas/claim.schema.json",
+    ROOT / "schemas/evidence-record.schema.json": ROOT
+    / "tsao_researcher/data/schemas/evidence-record.schema.json",
     ROOT / "schemas/v2/mathematical-contract-registry.schema.json": ROOT
     / "tsao_researcher/data/schemas/mathematical-contract-registry.schema.json",
     ROOT / "schemas/v2/execution-receipt.schema.json": ROOT

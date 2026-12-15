@@ -58,6 +58,16 @@ def test_rejects_missing_reverse_link(tmp_path: Path) -> None:
         validate_claim_graph(claims_path, evidence_path)
 
 
+def test_inference_needs_substantive_assumptions(tmp_path: Path) -> None:
+    evidence_path, claims_path = tmp_path / "evidence.jsonl", tmp_path / "claims.jsonl"
+    _write(evidence_path, [evidence(supports=["CL-1"])])
+    row = claim(evidence_ids=["EV-1"], claim_type="inference")
+    row["assumptions"] = ["  "]
+    _write(claims_path, [row])
+    with pytest.raises(ValueError, match="requires assumptions"):
+        validate_claim_graph(claims_path, evidence_path)
+
+
 def test_rejects_orphan_evidence_claim_reference(tmp_path: Path) -> None:
     evidence_path, claims_path = tmp_path / "evidence.jsonl", tmp_path / "claims.jsonl"
     _write(evidence_path, [evidence(supports=["CL-missing"])])

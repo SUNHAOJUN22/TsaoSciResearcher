@@ -39,7 +39,7 @@ def validate_claim_graph(
             raise ValueError(f"{claim_id}: duplicate evidence IDs")
         if row["claim_type"] in MATERIAL_CLAIM_TYPES and not evidence_ids:
             raise ValueError(f"{claim_id}: material claim requires evidence")
-        if row["claim_type"] == "inference" and not row["assumptions"]:
+        if row["claim_type"] == "inference" and not any(item.strip() for item in row["assumptions"]):
             raise ValueError(f"{claim_id}: inference requires assumptions")
         missing = set(evidence_ids) - evidence_by_id.keys()
         if missing:

@@ -165,7 +165,6 @@ def _attested_gates() -> dict[str, str]:
         "deterministic_visual_reports": "PASS",
         "docs_build": "PASS",
         "execution_receipts": "PASS",
-        "json_schemas_19": "PASS",
         "mypy_strict": "PASS",
         "repository_and_contract_audit": "PASS",
         "reproducibility_capsule": "PASS",
@@ -191,7 +190,6 @@ def _preflight_gates() -> dict[str, str]:
         "deterministic_visual_reports": "PASS",
         "docs_build": "NOT_RUN",
         "execution_receipts": "LOCAL_PREFLIGHT",
-        "json_schemas_19": "PASS",
         "mypy_strict": "NOT_RUN",
         "repository_and_contract_audit": "PASS",
         "reproducibility_capsule": "LOCAL_PREFLIGHT",
@@ -394,6 +392,8 @@ def build(
             "CI-only gates remain NOT_RUN or PARTIAL until GitHub Actions produces artifacts/VALIDATION_EVIDENCE.json and publication-attestation.json.",
             "Software checks do not grant scientific acceptance of external calculations or experiments.",
         ]
+    inventory = _inventory()
+    gates[f"json_schemas_{inventory['schemas']}"] = "PASS"
     return {
         "schema_version": "1.6",
         "validation_scope": scope,
@@ -403,7 +403,7 @@ def build(
         "compatibility": _compatibility(current),
         "compatibility_scope": compatibility_scope,
         "gates": gates,
-        "verified_inventory": _inventory(),
+        "verified_inventory": inventory,
         "provenance": {
             "digest_algorithm": (
                 "sha256(path\\0sha256(canonical-file-bytes)\\n); UTF-8 text uses LF line endings, "

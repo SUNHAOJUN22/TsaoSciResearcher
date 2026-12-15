@@ -492,9 +492,62 @@ def test_traceability_rejects_actual_registry_or_artifact_mismatch(tmp_path: Pat
     assert result["details"]["bidirectional_traceability"] is False
 
 
-def test_local_direct_evidence_without_execution_claim_can_verify(tmp_path: Path) -> None:
+def test_calculation_cannot_bypass_receipt_verification_by_changing_request_role(tmp_path: Path) -> None:
     _, spec = evidence_fixture(tmp_path)
     spec.update(evidence_roles=["direct"], execution_claim=False, execution_receipts=[])
+    result = check_evidence_traceability(spec)
+    assert result["status"] == "BLOCK"
+    assert result["details"]["bidirectional_traceability"] is False
+    assert any("registered calculation" in finding["message"] for finding in result["findings"])
+
+
+@pytest.mark.parametrize(
+    ("ledger", "changes"),
+    [
+        ("claims", {"status": "not-checked"}),
+        ("claims", {"confidence": 2}),
+        ("claims", {"claim_type": "inference", "assumptions": []}),
+        ("claims", {"claim_type": "inference", "assumptions": ["  "]}),
+        ("evidence", {"evidence_type": "planned"}),
+        ("evidence", {"limitations": "missing array"}),
+    ],
+)
+def test_traceability_rejects_invalid_registered_records(
+    tmp_path: Path, ledger: str, changes: dict[str, Any]
+) -> None:
+    root, spec = evidence_fixture(tmp_path)
+    path = root / f"{ledger}.jsonl"
+    overwrite_record(path, {**json.loads(path.read_text()), **changes})
+    result = check_evidence_traceability(spec)
+    assert result["status"] == "BLOCK"
+    assert result["details"]["verification_status"] == "LOCAL_VERIFICATION_FAILED"
+
+
+def test_local_direct_evidence_without_execution_claim_can_verify(tmp_path: Path) -> None:
+    root, spec = evidence_fixture(tmp_path)
+    statement = "The instrument recorded a signal."
+    measurement = root / "data/measurement.dat"
+    measurement.write_bytes(b"instrument reading\n")
+    claim = json.loads((root / "claims.jsonl").read_text())
+    claim.update(claim_type="observation", statement=statement, limitations=[])
+    overwrite_record(root / "claims.jsonl", claim)
+    evidence = json.loads((root / "evidence.jsonl").read_text())
+    evidence.update(
+        evidence_type="instrument_output",
+        source={
+            "kind": "instrument",
+            "locator": "data/measurement.dat",
+            "checksum": sha256_file(measurement),
+        },
+    )
+    overwrite_record(root / "evidence.jsonl", evidence)
+    spec.update(
+        claim=statement,
+        source_locators=["data/measurement.dat"],
+        evidence_roles=["direct"],
+        execution_claim=False,
+        execution_receipts=[],
+    )
     assert check_evidence_traceability(spec)["status"] == "PASS"
     spec["evidence_roles"] = ["TBD"]
     with pytest.raises(ValidationError, match="placeholder"):

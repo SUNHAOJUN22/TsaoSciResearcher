@@ -34,6 +34,7 @@ def test_validation_evidence_schema_16_and_lock_digest() -> None:
     )
     assert value["schema_version"] == "1.6"
     assert value["validation_scope"] == "current-tree"
+    assert value["gates"][f"json_schemas_{value['verified_inventory']['schemas']}"] == "PASS"
     assert value["provenance"]["commit_resolution"] == "external-attestation"
     assert len(value["provenance"]["dependency_lock_sha256"]) == 64
     assert value["provenance"]["dependency_lock_sha256"] == canonical_sha256(ROOT / "requirements-ci.lock")
@@ -45,6 +46,7 @@ def test_validation_evidence_schema_16_and_lock_digest() -> None:
 def test_checked_in_evidence_can_be_truthful_preflight() -> None:
     value = build_validation_evidence.build(evidence_date="2026-07-24")
     assert value["validation_scope"] == "preflight"
+    assert value["gates"][f"json_schemas_{value['verified_inventory']['schemas']}"] == "PASS"
     assert value["status"] == "PARTIAL"
     assert value["gates"]["critical_mutation_killed"] == "NOT_RUN"
     assert value["provenance"]["workflow_run_id"] is None

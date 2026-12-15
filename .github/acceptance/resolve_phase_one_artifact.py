@@ -1,4 +1,5 @@
 """Resolve the actual successful phase-one artifact from any workflow attempt."""
+
 from __future__ import annotations
 
 import json
@@ -14,7 +15,7 @@ def select_artifact(artifacts: list[dict], repository: str, run_id: str) -> dict
         name = item.get("name")
         if item.get("expired") is True or not isinstance(name, str) or not name.startswith(prefix):
             continue
-        suffix = name[len(prefix):]
+        suffix = name[len(prefix) :]
         if not re.fullmatch(r"[1-9][0-9]*", suffix):
             continue
         if type(item.get("id")) is not int or item["id"] <= 0:

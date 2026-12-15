@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from ._provenance_schema import validate_provenance
 from .errors import IntegrityError
 from .io import project_regular_file, read_jsonl, sha256_file
 from .state import project_root, verify
@@ -58,6 +59,13 @@ def resolve_traceability(
         or claim.get("status") in {"rejected", "superseded"}
     ):
         raise IntegrityError("claim ID/text/status does not match the live claim registry")
+    validate_provenance(claim, "claim.schema.json", "claim")
+    if claim["claim_type"] == "inference" and not any(item.strip() for item in claim["assumptions"]):
+        raise IntegrityError("inference requires substantive assumptions")
+    # The registry describes the claim. A request cannot turn a recorded
+    # calculation into a non-execution claim by omitting its receipt fields.
+    if claim["claim_type"] == "calculation" and not execution_claim:
+        raise IntegrityError("a registered calculation requires an execution claim and bound receipt")
     registered = _references(claim.get("evidence_ids"), "claim evidence_ids")
     registered_ids = set(registered)
     if (
@@ -86,6 +94,7 @@ def resolve_traceability(
         record = evidence.get(identifier)
         if record is None:
             raise IntegrityError(f"evidence ID is absent from registry: {identifier}")
+        validate_provenance(record, "evidence-record.schema.json", "evidence")
         supporting = _references(record.get("supports_claims"), "supports_claims")
         refuting = _references(record.get("refutes_claims", []), "refutes_claims")
         if set(supporting) & set(refuting) or claim_id not in supporting:

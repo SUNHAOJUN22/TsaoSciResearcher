@@ -20,6 +20,29 @@ including when a contributor uses `core.autocrlf=true`; binary artifacts retain
 their original bytes. The gate continues to reject CRLF and other encoding
 defects instead of normalizing them during validation.
 
+## Refreshing local evidence before a direct-main commit
+
+Stage any newly tracked source files first. The digest includes the tracked
+file list and reads the current working bytes. When the source or the pinned
+repository list changes, regenerate the local preflight record, the reports
+that consume it, and finally the aggregate checksum in this order.
+
+```bash
+python scripts/validate_unicode_integrity.py --write
+python scripts/build_validation_evidence.py --write --preflight
+python scripts/build_test_dashboard.py --write
+python scripts/build_engineering_report.py --write
+python scripts/generate_checksums.py --write
+python scripts/build_validation_evidence.py --check
+python scripts/build_test_dashboard.py --check
+python scripts/build_engineering_report.py --check
+python scripts/generate_checksums.py --check
+```
+
+Review and stage the generated differences together with the source. Any
+subsequent source edit, including formatting, requires another refresh.
+Only a completed CI run can produce an external attestation.
+
 ## Test evidence
 
 The complete CI regression records raw JUnit and a matching event witness with

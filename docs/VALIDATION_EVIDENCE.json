@@ -6,7 +6,7 @@
     "windows_python_3_12": "PASS"
   },
   "compatibility_scope": "Recorded compatibility results are a prior release baseline. CI-only gates for this source tree remain explicitly NOT_RUN or PARTIAL until an external attestation is created.",
-  "evidence_date": "2026-12-12",
+  "evidence_date": "2026-12-14",
   "gates": {
     "bandit_high_severity": "NOT_RUN",
     "bounded_performance": "LOCAL_PREFLIGHT",
@@ -19,7 +19,7 @@
     "deterministic_visual_reports": "PASS",
     "docs_build": "NOT_RUN",
     "execution_receipts": "LOCAL_PREFLIGHT",
-    "json_schemas_19": "PASS",
+    "json_schemas_20": "PASS",
     "mypy_strict": "NOT_RUN",
     "repository_and_contract_audit": "PASS",
     "reproducibility_capsule": "LOCAL_PREFLIGHT",
@@ -57,8 +57,8 @@
     "evidence_generated_from_commit": null,
     "external_attestation": "NOT_AVAILABLE_UNTIL_CI_COMPLETES",
     "publication_parent_commit": null,
-    "validated_file_count": 506,
-    "validated_tree_sha256": "49816da7fcd8f7d07b802a2c3523e27843b3a4ccee1ae192bf11a6711395794a",
+    "validated_file_count": 508,
+    "validated_tree_sha256": "9cd58377ac77513edb6d1d3e6cda63de7eb3f6baa202df4283cb3357d28a54fc",
     "workflow_job_id": null,
     "workflow_run_attempt": null,
     "workflow_run_id": null

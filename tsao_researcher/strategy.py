@@ -311,12 +311,15 @@ _SUPPORT_MARKERS = (
     "support",
     "supports",
     "supported",
+    "supporting",
     "confirm",
     "confirms",
+    "confirmed",
     "consistent with",
     "agreement with",
     "validate",
     "validated",
+    "validates",
     "支持",
     "证实",
     "一致",
@@ -326,19 +329,43 @@ _SUPPORT_MARKERS = (
 _CHALLENGE_MARKERS = (
     "contradict",
     "contradicts",
+    "contradicted",
+    "contradiction",
+    "contradictory",
     "inconsistent",
+    "disagreement with",
     "opposite",
     "null result",
+    "null results",
     "no effect",
+    "no significant effect",
+    "no significant difference",
     "failed to reproduce",
+    "did not reproduce",
     "not reproduced",
     "negative result",
+    "negative results",
     "矛盾",
     "不一致",
     "相反",
     "无显著",
+    "未见显著",
     "未复现",
     "负结果",
+)
+# These phrases challenge a claim even though the affirmative verb appears
+# inside them. Keep the patterns tied to that verb, not to the whole item.
+_NEGATIVE_FINDING = re.compile(
+    r"\b(?:not|never|(?:did|does|do|is|was|were|are)n['\u2019]t|failed\s+to)\s+"
+    r"(?:(?:statistically|significantly|fully|independently|been|in)\s+){0,2}"
+    r"(?:support(?:ed)?|confirm(?:ed)?|consistent\s+with|agreement\s+with|reproduce(?:d)?)\b"
+    r"|(?:不|未|没有|无法|不能)(?:能|能够)?(?:支持|证实|吻合|复现)"
+)
+_FAILED_VALIDATION = re.compile(
+    r"\b(?:failed|unsuccessful|did\s+not\s+pass)\s+(?:[a-z-]+\s+){0,3}validation\b"
+    r"|\bvalidation\s+(?:(?:has|had|was|is)\s+)?(?:failed|unsuccessful|did\s+not\s+pass|not\s+passed)\b"
+    r"|(?:未|不|没有|无法)(?:能)?通过(?:迁移|外部|前瞻|中试|现场)?验证"
+    r"|验证(?:已|并)?(?:失败|未通过|未能通过|不通过|没有通过|未成功)"
 )
 _IDENTIFIABILITY_WARNING_MARKERS = (
     "non-identifiable",
@@ -1717,11 +1744,12 @@ def _marker_hits(text: str, markers: tuple[str, ...]) -> list[str]:
 
 _UNAVAILABLE_EVIDENCE_PREFIX = re.compile(
     r"\b(?:no|not(?!\s+only\b)|without|lack(?:s|ing)?|absence\s+of|planned|proposed|"
-    r"scheduled|future|pending|intend(?:ed)?|plans?\s+(?:for|to)|"
+    r"scheduled|future|pending|never|failed\s+to|(?:did|does|do|is|was|were|are)n['\u2019]t|"
+    r"intend(?:ed)?|plans?\s+(?:for|to)|"
     r"(?:will|shall)\s+(?:perform|conduct|run|execute|collect|obtain|undertake))"
     r"(?:\s+[a-z-]+){0,4}\s*$"
-    r"|(?:尚未|还未|未|没有|无|缺乏|计划|拟|打算|预定)"
-    r"(?:进行|开展|完成|实施|独立|相关|任何|的|了|\s)*$"
+    r"|(?:尚未|还未|未|没有|无|缺乏|计划|拟|打算|预定|无法|不能)"
+    r"(?:进行|开展|完成|实施|独立|相关|任何|能|能够|的|了|\s)*$"
 )
 _UNAVAILABLE_EVIDENCE_SUFFIX = re.compile(
     r"^\s*(?:(?:validation|data|results?|evidence)\s+){0,2}"
@@ -1734,7 +1762,9 @@ _UNAVAILABLE_EVIDENCE_SUFFIX = re.compile(
 )
 
 
-def _affirmed_evidence_hits(text: str, markers: tuple[str, ...]) -> list[str]:
+def _affirmed_evidence_hits(
+    text: str, markers: tuple[str, ...], *, exclude_failed_validation: bool = False
+) -> list[str]:
     """Screen explicit declarations, never authenticate scientific evidence.
 
     Keep each clause independent and require Latin word boundaries. Explicitly
@@ -1746,6 +1776,8 @@ def _affirmed_evidence_hits(text: str, markers: tuple[str, ...]) -> list[str]:
         # In evidence status, 'not yet' is one negation, not the contrast 'yet'.
         sentence = re.sub(r"\bnot\s+yet\b", "not", sentence, flags=re.IGNORECASE)
         for clause in split_clauses(sentence):
+            if exclude_failed_validation and _FAILED_VALIDATION.search(clause.normalized):
+                continue
             for marker in markers:
                 normalized, compiled = _compiled_trigger(marker)
                 if normalized not in clause.normalized:
@@ -2098,7 +2130,9 @@ def _applicability_gate(text: str, conditions: list[str], evidence: list[str]) -
         dict.fromkeys(
             marker
             for item in evidence
-            for marker in _affirmed_evidence_hits(item, _TRANSFER_VALIDATION_MARKERS)
+            for marker in _affirmed_evidence_hits(
+                item, _TRANSFER_VALIDATION_MARKERS, exclude_failed_validation=True
+            )
         )
     )
     explicit = bool(extrapolation_markers)
@@ -2131,8 +2165,15 @@ def _evidence_conflict_gate(evidence: list[str]) -> dict[str, Any]:
     for item in evidence:
         evidence_id = f"EVI-{hashlib.sha256(item.encode('utf-8')).hexdigest()[:12]}"
         normalized = _normalize(item)
-        supports = bool(_marker_hits(normalized, _SUPPORT_MARKERS))
-        challenges = bool(_marker_hits(normalized, _CHALLENGE_MARKERS))
+        # A substring match turns "inconsistent with" and "不一致" into
+        # simultaneous support and refutation. Evaluate each clause separately
+        # so one item can still report genuinely mixed results.
+        supports = bool(_affirmed_evidence_hits(normalized, _SUPPORT_MARKERS))
+        challenges = bool(
+            _affirmed_evidence_hits(normalized, _CHALLENGE_MARKERS)
+            or _NEGATIVE_FINDING.search(normalized)
+            or _FAILED_VALIDATION.search(normalized)
+        )
         if challenges:
             challenging_ids.append(evidence_id)
         if supports:

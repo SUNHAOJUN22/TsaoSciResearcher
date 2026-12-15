@@ -115,3 +115,73 @@ def test_affirmed_transfer_evidence_requires_review_without_claiming_verificatio
     assert "EXTRAPOLATION_UNVALIDATED" not in result["decision_readiness"]["blocking_codes"]
     assert result["scientific_passport"]["evidence_contract"]["declared_only"] is True
     assert result["decision_readiness"]["automatic_approval"] is False
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "Measurements do not support the model",
+        "Measurements didn't support the model",
+        "Measurements are inconsistent with the model",
+        "Results are not in agreement with the model",
+        "Replication failed to confirm a difference",
+        "No significant effect",
+        "实验结果不支持该假设",
+        "测量结果与计算值不一致",
+        "独立测试未能证实这一结论",
+    ],
+)
+def test_negative_findings_do_not_also_count_as_support(evidence: str) -> None:
+    result = advise_computation_strategy("Predict pressure drop.", available_evidence=[evidence])
+    gate = result["integrity_gates"]["evidence_conflict"]
+    assert gate["supporting_evidence_ids"] == []
+    assert len(gate["challenging_evidence_ids"]) == 1
+    assert gate["conflict_detected"] is False
+    assert "EVIDENCE_CONFLICT_REVIEW_REQUIRED" in result["decision_readiness"]["review_codes"]
+
+
+@pytest.mark.parametrize(
+    "evidence", ["not validated", "no contradiction", "no supporting evidence", "unsupported assumption"]
+)
+def test_missing_or_unrelated_polarity_markers_remain_neutral(evidence: str) -> None:
+    result = advise_computation_strategy("Predict pressure drop.", available_evidence=[evidence])
+    gate = result["integrity_gates"]["evidence_conflict"]
+    assert len(gate["neutral_evidence_ids"]) == 1
+    assert gate["status"] == "pass"
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "The external validation failed across samples",
+        "Failed transfer validation",
+        "Field validation was unsuccessful",
+        "未通过外部验证",
+        "迁移验证失败",
+        "跨工况现场验证未通过",
+    ],
+)
+def test_failed_validation_cannot_unlock_extrapolation(evidence: str) -> None:
+    result = advise_computation_strategy(
+        "Predict pressure drop by extrapolation.",
+        ["pressure drop 120 kPa"],
+        ["303 K"],
+        available_evidence=[evidence],
+    )
+    gate = result["integrity_gates"]["applicability_extrapolation"]
+    assert gate["transfer_evidence_markers"] == []
+    assert "EXTRAPOLATION_UNVALIDATED" in result["decision_readiness"]["blocking_codes"]
+    assert result["integrity_gates"]["evidence_conflict"]["challenging_evidence_ids"]
+
+
+def test_conflicting_observations_in_one_source_retain_both_polarities() -> None:
+    result = advise_computation_strategy(
+        "Predict pressure drop by extrapolation.",
+        available_evidence=["Transfer validation failed, but field validation supports the model."],
+    )
+    conflict = result["integrity_gates"]["evidence_conflict"]
+    assert conflict["conflict_detected"]
+    assert conflict["supporting_evidence_ids"] == conflict["challenging_evidence_ids"]
+    applicability = result["integrity_gates"]["applicability_extrapolation"]
+    assert applicability["transfer_evidence_markers"] == ["field validation"]
+    assert applicability["status"] == "review-required"
